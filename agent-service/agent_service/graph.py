@@ -343,6 +343,19 @@ def _normalize_damage(item: dict[str, Any]) -> dict[str, Any]:
         "basis_excerpt": basis_excerpt,
     }
 
+def _apply_price_table(item: dict[str, Any]) -> dict[str, Any]:
+    """退租损坏估价：价目条款查到 → 用条款价（有据可依）；查不到 → 保留模型估价但打标，话术里注明以人工核定为准。"""
+    try:
+        hits = retrieve_repair_clauses(f"{item['item_name']} 维修 参考价 赔偿", top_k=1)
+        hit = hits[0] if hits else None
+        if hit and item["item_name"] in hit["text"]:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*元", hit["text"])
+            if m:
+                return {**item, "reference_amount": float(m.group(1)), "price_estimated": False}
+        return {**item, "price_estimated": True}
+    except Exception:
+        return {**item, "price_estimated": True}
+
 
 def has_checkout_context(message: str) -> bool:
     return any(w in message for w in CHECKOUT_CONTEXT_WORDS)
@@ -362,7 +375,6 @@ def is_repair_consult(message: str) -> bool:
     """
     return (not has_checkout_context(message)) and any(w in message for w in REPAIR_CONSULT_WORDS)
 
-# ============================ 报修域节点 ============================
 
 def understand_node(state: AgentState) -> dict[str, Any]:
     _emit_progress(state, "understanding")
@@ -741,8 +753,13 @@ def checkout_damage_node(state: AgentState) -> dict[str, Any]:
         return {"answer": "请先告诉我您打算哪天搬离，比如 3 月 15 日。"}
 
     try:
+        estimated_names: list[str] = []
         for raw in state.get("damage_items") or []:
             item = _normalize_damage(raw)
+            if item["responsibility"] == "TENANT":
+                item = _apply_price_table(item)
+                if item.get("price_estimated"):
+                    estimated_names.append(item["item_name"])
             checkout_add_damage(
                 tenant_id=tenant_id,
                 case_id=case["id"],
@@ -757,9 +774,12 @@ def checkout_damage_node(state: AgentState) -> dict[str, Any]:
 
         checkout_generate_settlement(tenant_id, case["id"])
         detail = checkout_settlement_detail(tenant_id, case["id"])
+        answer = _format_settlement_detail(detail)
+        if estimated_names:
+            answer += "\n（注：" + "、".join(estimated_names) + "的赔偿为参考估价，最终以人工核定为准。）"
         return {
             "checkout_detail": detail,
-            "answer": _format_settlement_detail(detail),
+            "answer": answer,
         }
     except JavaServiceError as exc:
         return {"answer": _map_java_error(exc)}
