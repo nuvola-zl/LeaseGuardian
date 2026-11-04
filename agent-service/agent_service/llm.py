@@ -71,7 +71,7 @@ def extract_slots(user_message: str) -> Optional[dict[str, Any]]:
 
 字段规则：
 - intent: 只能是 "repair" / "query" / "consult" / "chat"
-- 如果用户要报修/登记维修，intent="repair"
+- 如果用户要查询工单或问进度（如"我的工单怎么样了""修到哪了"），intent="query"
 - 如果用户要查询工单，intent="query"
 - 如果用户在咨询租务相关的规则、责任、价格、费用、流程等知识性问题
   （例如"楼道堆杂物怎么说""维修费谁出""违约金怎么算""养宠物有啥说法"），intent="consult"
@@ -142,8 +142,12 @@ def extract_checkout_slots(user_message: str) -> Optional[dict[str, Any]]:
     prompt = """
 你是 LeaseGuardian 退租流程的信息抽取器。只输出 JSON，不要解释、不要 Markdown。
 
+
+- "办"和"问"要分清：用户说"我要退租""帮我办退租"，是在启动流程（apply）；而"押金怎么退""还要办退租吗""如何取消"，是在问问题（consult）。
+  分不清的边缘情况，偏向判咨询——问错了只是多答一句话，办错了可就真的开了张单。
+
 intent 只能是：
-- checkout_consult：询问退租/押金/损坏/水电/注意事项等咨询
+- checkout_consult：询问退租/押金/损坏/水电/注意事项等咨询，以及"还要办退租吗""到期需要办理吗"这类流程疑问句
 - checkout_apply：明确要办理退租
 - damage_report：申报损坏，或回答“浴缸裂了/没有损坏/没有/无”等损坏登记（damage_items 为空数组）
 - checkout_confirm：确认退租/确认明细/好的/行/可以/就这样吧
@@ -344,8 +348,10 @@ def rewrite_query(user_message: str) -> str:
     """查询改写：口语问题 → 检索友好查询词。失败/未配置时原样返回。"""
     prompt = (
         "你是检索查询改写器。把用户的口语问题改写成适合检索的查询词："
-        "保留核心实体（如宠物、押金、水电），补充 2~4 个相关术语"
-        "（如 收费、规定、管理费、条款）。只输出改写后的查询词，不要解释。\n\n"
+        "保留核心实体，并从问题语义本身延伸 2~4 个同义/相关词"
+        "（如'怎么退'可补'退还''退回'，'多少钱'可补'价格''费用'）。"
+        "铁规则：不得引入问题里没有的新主题词（问押金就不要冒出物业费）。"
+        "只输出改写后的查询词，不要解释。\n\n"
         f"用户问题：{user_message}"
     )
     try:

@@ -115,6 +115,7 @@ def _vector_top(query: str, domains: list[str], top_k: int) -> list[dict[str, An
             "clause_no": meta.get("clause_no"),
             "title": meta.get("title"),
             "score": 1 - dist,
+            "vector_score": 1 - dist,
             "source": "vector",
         })
     return items
@@ -164,7 +165,10 @@ def _rerank(query: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]
             out.append(c)
         return out
     except Exception:
-        return candidates
+        ranked = sorted((dict(c) for c in candidates), key=lambda c: c.get("vector_score", 0), reverse=True)
+        for c in ranked:
+            c["rerank_fallback"] = True
+        return ranked
 
 def retrieve_clauses(query: str, domain: str, top_k: int = 2,
                      score_threshold: Optional[float] = None,
@@ -235,7 +239,11 @@ def invalidate_domain_cache(domain: Optional[str] = None) -> None:
     if domain is None:
         _BM25_CACHE.clear()
     else:
-        _BM25_CACHE.pop(domain, None)
+        # 组合键（如 "custom|checkout"）里也含该域，必须一并清掉，
+        # 否则文件上传/替换后 BM25 半边一直用旧索引
+        stale_keys = [k for k in _BM25_CACHE if domain in k.split("|")]
+        for k in stale_keys:
+            _BM25_CACHE.pop(k, None)
 
 
 def _slug(text: str) -> str:
@@ -246,21 +254,31 @@ def _slug(text: str) -> str:
 def parse_markdown_to_docs(markdown: str, domain: str, doc_id: str) -> list[dict[str, Any]]:
     """
     按 Markdown 二级标题切条款。
+    ## 之前的前言（书名行等）直接丢弃，避免产生"只有标题没有内容"的幽灵块。
     如果没有 ##，则整篇作为一个条款。
     """
     lines = markdown.splitlines()
     chunks: list[str] = []
     current: list[str] = []
+    seen_heading = False
 
     for line in lines:
         if line.startswith("## "):
-            if current:
+            if seen_heading and current:
                 chunks.append("\n".join(current).strip())
             current = [line]
-        else:
+            seen_heading = True
+        elif seen_heading:
             current.append(line)
-    if current:
-        chunks.append("\n".join(current).strip())
+        # else: ## 之前的前言行，丢弃
+
+    if seen_heading:
+        if current:
+            chunks.append("\n".join(current).strip())
+    else:
+        whole = markdown.strip()
+        if whole:
+            chunks.append(whole)
 
     docs: list[dict[str, Any]] = []
     seen: set[str] = set()

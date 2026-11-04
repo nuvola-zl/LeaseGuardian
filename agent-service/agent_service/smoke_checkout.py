@@ -172,7 +172,8 @@ def main():
     check("7-确认成功", ("退租完成" in ans) or ("已释放" in ans), ans)
 
     # 6. 重复确认必须被拒
-    ans = chat(token, "确认")
+    # 用完整指令"确认退租"：单独的"确认"没有退租上下文，会落入闲聊通道，拒绝语义只有进了 checkout 域才确定
+    ans = chat(token, "确认退租")
     check(
         "8-重复确认被拒",
         ("已结束" in ans) or ("无法" in ans) or ("没有" in ans),
@@ -187,7 +188,7 @@ def main():
         json={
             "username": new_user,
             "password": "12345678",
-            "roomNo": room_no,
+            "room_no": room_no,
         },
     )
     check("9-房间已释放可再注册", r.status_code == 200, f"http={r.status_code} body={r.text}")

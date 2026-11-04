@@ -78,10 +78,12 @@ POLICY_CONSULT_WORDS = (
     "能不能", "可以吗", "怎么", "如何", "怎样", "规定", "禁止", "要求",
     "安全吗", "允许", "怎么办", "在哪", "哪里",
 )
-
+CASUAL_WORDS = ("笨", "傻", "蠢", "垃圾", "废物", "讨厌", "滚开")
 
 def is_policy_consult(message: str) -> bool:
     """通用条款咨询：报修/退租入口共用，按 scene 分流到对应知识问答。"""
+    if any(w in message for w in CASUAL_WORDS):
+        return False   # 闲聊/吐槽不抢咨询通道，交给 LLM 判
     return any(w in message for w in POLICY_CONSULT_WORDS) \
         and not any(w in message for w in REPAIR_STRONG_WORDS)
 
@@ -209,7 +211,13 @@ def parse_repair_command(message: str) -> Optional[dict[str, Any]]:
 
 
 def parse_query_command(message: str) -> bool:
-    return bool(message and message.strip().startswith("查工单"))
+    if not message:
+        return False
+    text = message.strip()
+    if text.startswith("查工单"):
+        return True
+    # 问工单进度类：提到"工单"且带进度词
+    return ("工单" in text) and any(w in text for w in ("怎么样", "进度", "到哪", "如何", "状态"))
 
 
 def needs_clarify(description: Optional[str]) -> bool:
@@ -400,15 +408,15 @@ def understand_node(state: AgentState) -> dict[str, Any]:
             "description": rule_repair["description"],
             "request_id": rule_repair["request_id"],
         }
-    # 报修政策/价格咨询：不进 identity，不需要登录
-    if is_repair_consult(message):
-        return {"route": "repair_consult", "resume_hint": pending_case}
-    # 报修政策/价格咨询：不进 identity，不需要登录
-    # 通用条款咨询兜底（两个入口共用）：能不能/怎么/规定/禁止类 → 知识问答
-    if is_policy_consult(message):
-        if scene_checkout:
-            return {"route": "checkout_consult"}
-        return {"route": "repair_consult"}
+    # # 报修政策/价格咨询：不进 identity，不需要登录
+    # if is_repair_consult(message):
+    #     return {"route": "repair_consult", "resume_hint": pending_case}
+    # # 报修政策/价格咨询：不进 identity，不需要登录
+    # # 通用条款咨询兜底（两个入口共用）：能不能/怎么/规定/禁止类 → 知识问答
+    # if is_policy_consult(message):
+    #     if scene_checkout or has_checkout_context(message):
+    #         return {"route": "checkout_consult"}
+    #     return {"route": "repair_consult"}
 
     strong_repair = any(w in message for w in REPAIR_STRONG_WORDS) and not has_checkout_context(message)
     explicit_checkout_signal = any(w in message for w in EXPLICIT_CHECKOUT_WORDS)
@@ -485,12 +493,21 @@ def understand_node(state: AgentState) -> dict[str, Any]:
         if scene_checkout or has_checkout_context(message):
             return {"route": "checkout_consult"}
         return {"route": "repair_consult"}
+    # 关键词兜底（换岗后）：只在 LLM 缺席（抽取失败）时顶班判咨询
+    if is_repair_consult(message):
+        return {"route": "repair_consult", "resume_hint": pending_case}
+    if is_policy_consult(message):
+        if scene_checkout or has_checkout_context(message):
+            return {"route": "checkout_consult"}
+        return {"route": "repair_consult"}
     return {"route": "chat", "resume_hint": pending_case}
 
 
 def route_after_understand(state: AgentState) -> str:
-    return state["route"]
-
+    route = state["route"]
+    extra = f" intent={state.get('checkout_intent')}" if route == "checkout" else ""
+    print(f"[route] {state['message'][:40]!r} -> {route}{extra}")
+    return route
 
 def chat_node(state: AgentState) -> dict[str, Any]:
     answer = chat_once(
@@ -623,6 +640,10 @@ def checkout_router_node(state: AgentState) -> dict[str, Any]:
         if intent == "checkout_consult" or state.get("side_question"):
             return {"checkout_next": "consult"}
         if intent in {"checkout_apply", "damage_report"}:
+            # 开单授权校验：LLM 说"要办"不算数，用户必须明说（无明词 → 降级咨询）
+            message = state.get("message") or ""
+            if not any(w in message for w in EXPLICIT_CHECKOUT_WORDS):
+                return {"checkout_next": "consult"}
             return {"checkout_next": "start"}
         return {"checkout_next": "answer", "answer": "当前没有进行中的退租单；如果你想退租，我可以直接帮你发起。"}
 
@@ -673,9 +694,13 @@ def checkout_consult_node(state: AgentState) -> dict[str, Any]:
     case = state.get("termination_case")
 
     query = rewrite_query(message)   # 规则法退役，LLM 改写上岗
-    hits = retrieve_checkout_clauses(query, top_k=1)
+    hits = retrieve_checkout_clauses(query, top_k=3)
     rs = hits[0].get("rerank_score")
-    if hits and (rs is None or rs >= 0.3):  # 有 rerank 分且够高才答；降级维持原行为
+    if rs is not None:
+        ok = rs >= 0.3          # 重排正常：用它的分
+    else:
+        ok = hits[0].get("vector_score", 0) >= 0.55   # 重排挂了：用向量分兜底
+    if hits and ok:
         h = hits[0]
         lines = [ln.strip() for ln in h["text"].splitlines() if ln.strip()]
         excerpt = next((ln for ln in lines if not ln.startswith("#")), h["text"][:80])
@@ -840,9 +865,13 @@ def repair_consult_node(state: AgentState) -> dict[str, Any]:
     message = state.get("message") or ""
 
     query = rewrite_query(message)   # 关键词构造退役，LLM 改写上岗
-    hits = retrieve_repair_clauses(query, top_k=1)
+    hits = retrieve_repair_clauses(query, top_k=3)
     rs = hits[0].get("rerank_score")
-    if hits and (rs is None or rs >= 0.3):  # 有 rerank 分且够高才答；降级维持原行为
+    if rs is not None:
+        ok = rs >= 0.3  # 重排正常：用它的分
+    else:
+        ok = hits[0].get("vector_score", 0) >= 0.55  # 重排挂了：用向量分兜底
+    if hits and ok:
         h = hits[0]
         lines = [ln.strip() for ln in h["text"].splitlines() if ln.strip()]
         excerpt = next((ln for ln in lines if not ln.startswith("#")), h["text"][:80])
