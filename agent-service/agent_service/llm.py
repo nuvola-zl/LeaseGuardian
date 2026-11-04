@@ -45,8 +45,9 @@ def chat_once(user_message: str, history_text: Optional[str] = None) -> str:
         )
         content = resp.choices[0].message.content
         return (content or "").strip() or "收到"
-    except Exception as exc:
-        raise LLMError(str(exc)) from exc
+    except Exception:
+        # 原来是 raise LLMError(...)；改成兜底，和 extract_slots 等兄弟统一
+        return "抱歉，我这边把自己弄丢了，开了个小差，请稍后再试一次～"
 
 
 def _parse_json_object(content: str) -> Optional[dict[str, Any]]:
@@ -135,7 +136,7 @@ CHECKOUT_INTENTS = {
 }
 
 
-def extract_checkout_slots(user_message: str) -> Optional[dict[str, Any]]:
+def extract_checkout_slots(user_message: str, has_active_case: bool = False) -> Optional[dict[str, Any]]:
     """
     退租域抽取。只负责理解，不负责执行。
     """
@@ -177,11 +178,12 @@ intent 只能是：
 """
 
     try:
+        user_content = user_message + ("\n（背景：用户正有一张进行中的退租单）" if has_active_case else "")
         resp = _client.chat.completions.create(
             model=settings.openai_model,
             messages=[
                 {"role": "system", "content": prompt},
-                {"role": "user", "content": user_message},
+                {"role": "user", "content": user_content},
             ],
             temperature=0,
         )

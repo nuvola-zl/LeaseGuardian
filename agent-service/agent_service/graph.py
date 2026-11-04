@@ -432,7 +432,7 @@ def understand_node(state: AgentState) -> dict[str, Any]:
     )
 
     # 第一层：LLM 抽取
-    checkout_slots = extract_checkout_slots(message) if checkout_allowed else None
+    checkout_slots = extract_checkout_slots(message,has_active_case=active_case is not None) if checkout_allowed else None
     if checkout_slots:
         if checkout_slots["move_out_date"] is None and len(message) <= 10:
             date_str = _extract_date(message) or _infer_fuzzy_date(message)
@@ -503,8 +503,17 @@ def understand_node(state: AgentState) -> dict[str, Any]:
     return {"route": "chat", "resume_hint": pending_case}
 
 
+VALID_ROUTES = {
+    "clarify", "repair", "query", "repair_consult",
+    "checkout", "chat", "greeting", "support", "checkout_consult",
+}
+
 def route_after_understand(state: AgentState) -> str:
     route = state["route"]
+    if route not in VALID_ROUTES:
+        # 未知路由：降级到闲聊兜底，绝不让图在映射查找处崩掉
+        print(f"[route] unknown route {route!r}, fallback to chat")
+        route = "chat"
     extra = f" intent={state.get('checkout_intent')}" if route == "checkout" else ""
     print(f"[route] {state['message'][:40]!r} -> {route}{extra}")
     return route
@@ -693,13 +702,19 @@ def checkout_consult_node(state: AgentState) -> dict[str, Any]:
     message = state.get("message") or ""
     case = state.get("termination_case")
 
-    query = rewrite_query(message)   # 规则法退役，LLM 改写上岗
-    hits = retrieve_checkout_clauses(query, top_k=3)
-    rs = hits[0].get("rerank_score")
-    if rs is not None:
+    try:
+        query = rewrite_query(message)
+        hits = retrieve_checkout_clauses(query, top_k=3)
+    except Exception:
+        hits = []
+
+    rs = hits[0].get("rerank_score") if hits else None   # 顺手修：hits 为空原来会 IndexError
+    if hits and rs is not None:
         ok = rs >= 0.3          # 重排正常：用它的分
-    else:
+    elif hits:
         ok = hits[0].get("vector_score", 0) >= 0.55   # 重排挂了：用向量分兜底
+    else:
+        ok = False
     if hits and ok:
         h = hits[0]
         lines = [ln.strip() for ln in h["text"].splitlines() if ln.strip()]
@@ -864,13 +879,19 @@ def repair_consult_node(state: AgentState) -> dict[str, Any]:
     _emit_progress(state, "processing")
     message = state.get("message") or ""
 
-    query = rewrite_query(message)   # 关键词构造退役，LLM 改写上岗
-    hits = retrieve_repair_clauses(query, top_k=3)
-    rs = hits[0].get("rerank_score")
-    if rs is not None:
-        ok = rs >= 0.3  # 重排正常：用它的分
+    try:
+        query = rewrite_query(message)
+        hits = retrieve_repair_clauses(query, top_k=3)
+    except Exception:
+        hits = []
+
+    rs = hits[0].get("rerank_score") if hits else None   # 顺手修：hits 为空原来会 IndexError
+    if hits and rs is not None:
+        ok = rs >= 0.3          # 重排正常：用它的分
+    elif hits:
+        ok = hits[0].get("vector_score", 0) >= 0.55   # 重排挂了：用向量分兜底
     else:
-        ok = hits[0].get("vector_score", 0) >= 0.55  # 重排挂了：用向量分兜底
+        ok = False
     if hits and ok:
         h = hits[0]
         lines = [ln.strip() for ln in h["text"].splitlines() if ln.strip()]
@@ -982,6 +1003,7 @@ def build_graph():
             "chat": "chat_node",
             "greeting": "greeting_node",
             "support": "support_node",
+            "checkout_consult": "checkout_consult_node",
         },
     )
 
