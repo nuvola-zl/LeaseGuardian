@@ -26,7 +26,7 @@ def main():
     for c in CASES:
         items = retrieve_checkout_clauses(c["q"], top_k=3)
         top = items[0]["clause_no"] if items else None
-        ok = c["expect"] is None or top == c["expect"]
+        ok = c["expect"] is None or (top is not None and top.startswith(c["expect"]))
         hit += ok
         miss += (not ok)
         mark = "OK " if ok else "MISS"

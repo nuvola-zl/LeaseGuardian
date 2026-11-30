@@ -66,7 +66,7 @@ def test_needs_clarify():
 def test_consult_gates():
     assert graph_mod.is_repair_consult("水龙头维修多少钱") is True
     assert graph_mod.is_repair_consult("押金怎么退") is False
-    assert graph_mod.is_policy_consult("楼道能堆杂物吗") is True
+    assert graph_mod.is_policy_consult("楼道能不能堆杂物") is True
     assert graph_mod.is_policy_consult("你怎么这么笨") is False   # 闲聊词护栏
     assert graph_mod.is_policy_consult("厨房水龙头漏水怎么办") is False  # 强报修词优先
 

@@ -64,5 +64,5 @@ uvicorn agent_service.main:app --host 127.0.0.1 --port 8000
 ## 下一步建议
 
 - 做最终目录统一
-- 补 `.env.example` / `requirements.txt`
 - 做一次演示数据初始化脚本
+- 补充长期记忆与多租户支持
