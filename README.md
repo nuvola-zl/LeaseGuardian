@@ -26,7 +26,7 @@ LeaseGuardian 是一个练手项目，目标是打通“租客入住 → 报修 
 - [B 域：账号与登录](docs/B-auth-domain.md)
 - [C 域：退租与 checkout](docs/C-checkout-domain.md)
 - [D 域：前端说明](docs/D-frontend.md)
-- [E：评测报告与面试要点](docs/E-评测报告与面试要点.md)
+- [E：评测报告](docs/E-评测报告.md)
 - [F：工程护栏改造记录](docs/F-工程护栏改造记录.md)
 
 ## 工程护栏
@@ -48,7 +48,10 @@ cd agent-service
 .\.venv\Scripts\python.exe -m pytest tests/test_guard.py -q
 .\.venv\Scripts\python.exe tests/test_pure.py
 .\.venv\Scripts\python.exe tests/smoke_guard_http.py
+.\.venv\Scripts\python.exe tests/stress_guard.py   # 并发压测护栏，假 client 零 token
 ```
+
+压测报告与结果数据归拢在项目根目录 [`护栏压测/`](护栏压测/README.md)（含三场景结果与原始 JSON）。
 
 ## 启动顺序
 

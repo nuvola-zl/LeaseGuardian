@@ -1,0 +1,39 @@
+{
+  "token_consumed": 0,
+  "scenarios": [
+    {
+      "name": "匿名限流准确性",
+      "total": 20,
+      "ok": 5,
+      "429": 15,
+      "other": {},
+      "elapsed_ms": 30,
+      "pass": true
+    },
+    {
+      "name": "预算跨线程与日志完整性",
+      "total": 50,
+      "ok": 50,
+      "latency_avg_ms": 138,
+      "latency_p95_ms": 157,
+      "elapsed_ms": 172,
+      "chat_traces": 50,
+      "llm_events": 200,
+      "bad_lines": 0,
+      "llm_calls_dist": {
+        "4": 50
+      },
+      "statuses": {
+        "ok": 50
+      },
+      "pass": true
+    },
+    {
+      "name": "单请求预算上限",
+      "max": 8,
+      "used": 8,
+      "blocked_purpose": "probe_8",
+      "pass": true
+    }
+  ]
+}
