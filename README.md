@@ -26,6 +26,29 @@ LeaseGuardian 是一个练手项目，目标是打通“租客入住 → 报修 
 - [B 域：账号与登录](docs/B-auth-domain.md)
 - [C 域：退租与 checkout](docs/C-checkout-domain.md)
 - [D 域：前端说明](docs/D-frontend.md)
+- [E：评测报告与面试要点](docs/E-评测报告与面试要点.md)
+- [F：工程护栏改造记录](docs/F-工程护栏改造记录.md)
+
+## 工程护栏
+
+对话服务已加横切护栏（详见 [F 文档](docs/F-工程护栏改造记录.md)）：
+
+- 限流：已登录 / 匿名双维度滑动窗口，匿名配额更严
+- 预算：单次对话最多 8 次 LLM 调用，超出自动降级到规则兜底
+- 鉴权：RAG 管理接口需携带 JWT
+- 可观测：每次对话落一条 JSONL 到 `agent-service/agent_service/logs/`
+
+所有开关在 `agent-service/.env.example` 中，均有默认值，不配也能跑。
+
+测试（不连 LLM / Java，离线可跑）：
+
+```powershell
+cd agent-service
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest tests/test_guard.py -q
+.\.venv\Scripts\python.exe tests/test_pure.py
+.\.venv\Scripts\python.exe tests/smoke_guard_http.py
+```
 
 ## 启动顺序
 

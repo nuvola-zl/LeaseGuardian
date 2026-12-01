@@ -5,6 +5,7 @@ from typing import Any, Optional
 from openai import OpenAI
 
 from .config import settings
+from .guard.llm_gateway import call_llm
 
 
 class LLMError(RuntimeError):
@@ -35,7 +36,7 @@ def chat_once(user_message: str, history_text: Optional[str] = None) -> str:
         user_content = user_message
 
     try:
-        resp = _client.chat.completions.create(
+        resp = call_llm("chat_once", _client,
             model=settings.openai_model,
             messages=[
                 {"role": "system", "content": system_content},
@@ -89,7 +90,7 @@ def extract_slots(user_message: str) -> Optional[dict[str, Any]]:
 """
 
     try:
-        resp = _client.chat.completions.create(
+        resp = call_llm("extract_repair_slots", _client,
             model=settings.openai_model,
             messages=[
                 {"role": "system", "content": prompt},
@@ -179,7 +180,7 @@ intent 只能是：
 
     try:
         user_content = user_message + ("\n（背景：用户正有一张进行中的退租单）" if has_active_case else "")
-        resp = _client.chat.completions.create(
+        resp = call_llm("extract_checkout_slots", _client,
             model=settings.openai_model,
             messages=[
                 {"role": "system", "content": prompt},
@@ -302,7 +303,7 @@ def polish_answer(
     try:
         if progress is not None:
             parts: list[str] = []
-            stream = _client.chat.completions.create(
+            stream = call_llm("persona_stream", _client,
                 model=settings.openai_model_persona,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.7,
@@ -315,7 +316,7 @@ def polish_answer(
                     progress.put({"type": "token", "text": delta})
             return "".join(parts) or fact_text
 
-        resp = _client.chat.completions.create(
+        resp = call_llm("persona", _client,
             model=settings.openai_model_persona,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.7,
@@ -336,7 +337,7 @@ def summarize_history(existing_summary: str, batch_text: str) -> str:
         f"【本轮老对话】\n{batch_text}"
     )
     try:
-        resp = _client.chat.completions.create(
+        resp = call_llm("summarize_history", _client,
             model=settings.openai_model_persona,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
@@ -357,7 +358,7 @@ def rewrite_query(user_message: str) -> str:
         f"用户问题：{user_message}"
     )
     try:
-        resp = _client.chat.completions.create(
+        resp = call_llm("rewrite_query", _client,
             model=settings.openai_model_persona,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
@@ -376,7 +377,7 @@ def get_repair_tips(description: str) -> Optional[str]:
         f"报修描述：{description}"
     )
     try:
-        resp = _client.chat.completions.create(
+        resp = call_llm("repair_tips", _client,
             model=settings.openai_model_persona,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,

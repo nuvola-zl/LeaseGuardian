@@ -1,10 +1,19 @@
 from typing import Any, Optional
 import os
 import shutil
+import time
+from contextvars import copy_context
 
-from fastapi import UploadFile, File
+from fastapi import Request, Depends, UploadFile, File
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+
+# 工程护栏：限流 / 鉴权 / LLM 预算 / 链路日志（不碰业务编排）
+from .guard.rate_limit import new_budget, check_rate_limit
+from .guard.llm_gateway import set_budget, reset_budget
+from .guard.observability import write_chat_trace
+from .guard.auth import require_user
 from .llm import summarize_history
 from .graph import agent_graph
 from .llm import LLMError
@@ -43,19 +52,37 @@ class ChatResponse(BaseModel):
 
 
 class RepairDebugRequest(BaseModel):
-    description: str = Field(min_length=1)
+    description: str = Field(min_length=1, max_length=2000)  # 防超长输入刷 token
     request_id: Optional[str] = None
+
+
+# 输入长度上限：message 直接决定 LLM token 消耗，必须设天花板
+MAX_MESSAGE_LEN = int(os.getenv("GUARD_MAX_MESSAGE_LEN", "2000"))
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
+
+def _client_ip(request: Request) -> str:
+    """取客户端 IP；有反向代理时优先 X-Forwarded-For 首段。"""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _bearer_token(authorization: Optional[str]) -> Optional[str]:
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization.split(None, 1)[1].strip() or None
+    return None
+
 _UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "rag", "uploads")
 
 
 @app.post("/rag/upload")
-async def rag_upload(file: UploadFile = File(...)):
+async def rag_upload(file: UploadFile = File(...), _user: dict = Depends(require_user)):
     """上传 .md/.txt/.pdf；同名文件整文件替换，避免旧条款残留。"""
     from pathlib import PurePosixPath
     from .rag.core import add_documents, delete_documents_by_doc, parse_markdown_to_docs
@@ -95,10 +122,23 @@ async def rag_upload(file: UploadFile = File(...)):
 
 
 @app.post("/repair")
-def repair_debug(req: RepairDebugRequest, authorization: Optional[str] = Header(default=None)):
-    token = None
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(None, 1)[1]
+def repair_debug(req: RepairDebugRequest, request: Request, authorization: Optional[str] = Header(default=None)):
+    token = _bearer_token(authorization)
+
+    # /repair 直接落库建单，同样要防刷：复用与 /chat 相同的双维度限流
+    user_key = None
+    if token:
+        try:
+            user_key = str(get_current_user(token)["user_id"])
+        except Exception:
+            user_key = None
+    decision = check_rate_limit(user_key=user_key, client_ip=_client_ip(request))
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"操作太频繁，请 {decision.retry_after} 秒后重试",
+            headers={"Retry-After": str(decision.retry_after)},
+        )
 
     try:
         user_context = get_current_user(token)
@@ -283,10 +323,34 @@ def _update_repair_session_state(
         pass
 
 @app.post("/chat")
-def chat(req: ChatRequest, authorization: Optional[str] = Header(default=None)):
-    token = None
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(None, 1)[1]
+def chat(req: ChatRequest, request: Request, authorization: Optional[str] = Header(default=None)):
+    started_at = time.monotonic()
+
+    # 输入长度校验：message 直接换算成 token 成本，先挡超长输入
+    if len(req.message) > MAX_MESSAGE_LEN:
+        raise HTTPException(status_code=413, detail=f"消息过长（上限 {MAX_MESSAGE_LEN} 字）")
+
+    token = _bearer_token(authorization)
+
+    # 限流：已登录按用户维度（宽松），匿名按 IP（更严）。
+    # 无有效 token 也允许对话（保留原有匿名体验），但配额低，防刷。
+    user_key = None
+    if token:
+        try:
+            user_key = str(get_current_user(token)["user_id"])
+        except Exception:
+            user_key = None  # 无效 token 退化成匿名配额，不直接拒绝
+    decision = check_rate_limit(user_key=user_key, client_ip=_client_ip(request))
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"操作太频繁，请 {decision.retry_after} 秒后重试",
+            headers={"Retry-After": str(decision.retry_after)},
+        )
+
+    # 单请求 LLM 预算：跨线程共享同一个预算对象（下面 copy_context 带进图线程）
+    budget = new_budget()
+    budget_token = set_budget(budget)
 
     session_id = _ensure_chat_session(req, token)
 
@@ -380,10 +444,14 @@ def chat(req: ChatRequest, authorization: Optional[str] = Header(default=None)):
         except Exception as exc:
             progress.put({"type": "error", "message": str(exc)})
 
-    threading.Thread(target=run_graph, daemon=True).start()
+    # copy_context 把当前请求上下文（含 LLM 预算）带进图线程，
+    # 否则子线程看不到 ContextVar，预算会失效。
+    graph_context = copy_context()
+    threading.Thread(target=graph_context.run, args=(run_graph,), daemon=True).start()
 
     def sse():
         final_result = None
+        error_msg = ""
         while True:
             item = progress.get()
             t = item.get("type")
@@ -395,8 +463,49 @@ def chat(req: ChatRequest, authorization: Optional[str] = Header(default=None)):
                 final_result = item["result"]
                 break
             elif t == "error":
-                yield f'event: error\ndata: {json.dumps({"message": item["message"]}, ensure_ascii=False)}\n\n'
-                return
+                error_msg = item.get("message", "")
+                yield f'event: error\ndata: {json.dumps({"message": error_msg}, ensure_ascii=False)}\n\n'
+                break
+
+        # 链路日志收口：一次请求一条，无论成功失败都记账。
+        # 放在两个出口汇合处（break 后），日志失败由 observability 内部吞掉，不影响流。
+        answer_len = 0
+        route = ""
+        retrieved = 0
+        rerank_fallback = False
+        if final_result is not None:
+            answer_text = final_result.get("answer") or ""
+            answer_len = len(answer_text)
+            route = final_result.get("route") or ""
+            detail = final_result.get("checkout_detail") or {}
+            if isinstance(detail, dict):
+                retrieved = len(detail.get("basis_clauses") or [])
+            rerank_fallback = bool(detail.get("rerank_fallback")) if isinstance(detail, dict) else False
+
+        write_chat_trace(
+            session_id=session_id,
+            user_id=user_key,
+            scene=scene,
+            route=route,
+            message_len=len(req.message),
+            answer_len=answer_len,
+            llm_calls=budget.used,
+            llm_max=budget.max_calls,
+            degraded_steps=list(budget.degraded_steps),
+            elapsed_ms=int((time.monotonic() - started_at) * 1000),
+            status="error" if error_msg else "ok",
+            error=error_msg,
+            retrieved=retrieved,
+            rerank_fallback=rerank_fallback,
+        )
+        # 预算 ContextVar 在请求结束时归还，避免长连接下累积
+        try:
+            reset_budget(budget_token)
+        except Exception:
+            pass
+
+        if error_msg:
+            return
 
         answer = final_result["answer"]
 
@@ -436,13 +545,13 @@ def _safe_upload_name(filename: str) -> str:
 
 
 @app.get("/rag/files")
-def rag_files():
+def rag_files(_user: dict = Depends(require_user)):
     os.makedirs(_UPLOAD_DIR, exist_ok=True)
     return [{"filename": n} for n in sorted(os.listdir(_UPLOAD_DIR))]
 
 
 @app.delete("/rag/files/{filename}")
-def rag_delete_file(filename: str):
+def rag_delete_file(filename: str, _user: dict = Depends(require_user)):
     safe = _safe_upload_name(filename)
     path = os.path.join(_UPLOAD_DIR, safe)
     if os.path.exists(path):

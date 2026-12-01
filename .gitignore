@@ -24,3 +24,8 @@ Thumbs.db
 frontend.iml
 
 agent-service/agent_service/rag/uploads/
+
+# 运行期链路日志（本地观测产物，不入库）
+agent-service/agent_service/logs/
+__pycache__/
+*.pyc
